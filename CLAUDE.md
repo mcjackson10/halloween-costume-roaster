@@ -30,6 +30,10 @@ python3 halloween_roaster.py --manual
 # Custom cooldown (seconds between detections)
 python3 halloween_roaster.py --cooldown 90
 
+# Disable barge-in if the speaker bleeds into the mic and the roaster
+# interrupts itself (no acoustic echo cancellation on the Pi)
+python3 halloween_roaster.py --no-barge-in
+
 # View all options
 python3 halloween_roaster.py --help
 ```
@@ -41,6 +45,9 @@ python3 test_components.py
 
 # Test person detection logic (unit tests, no hardware required)
 python3 test_person_detection.py
+
+# Test the full-duplex audio pipeline (no hardware, no API key, no network)
+python3 test_audio_pipeline.py
 
 # Test individual hardware components
 arecord -d 5 test.wav                # Test microphone
@@ -100,23 +107,27 @@ SYSTEM_PROMPT = "..."  # ~1200-char personality prompt
    - Converts BGR → RGB → PIL Image → JPEG bytes (quality=85)
    - Returns `(PIL Image, raw JPEG bytes)` tuple
 
-5. **Audio I/O with PyAudio** (halloween_roaster.py:188-247)
-   - **Playback** (`_play_worker`, line 188): Background thread consuming a `queue.Queue` of raw 24 kHz PCM chunks and writing them to the speaker stream in real time
-   - **Recording** (`record_pcm`, line 207): Records from mic at 16 kHz; stops after `silence_timeout` (2.0s default) of sub-threshold audio (RMS < 300); returns `None` if no speech detected
+5. **Audio I/O with PyAudio — full duplex** (halloween_roaster.py:229-326)
+   - **Speaker** (`_ensure_speaker`, line 229): Opens the 24 kHz output stream and its playback thread **once** for the life of the process; every interaction reuses them. `_play_worker` (line 245) drains `self.play_q` to the stream.
+   - **Playback window** (`_enqueue_audio`, line 257): Tracks `playback_until` — the monotonic time queued audio will actually finish sounding — so the echo guard knows when the roaster is still audible. `_flush_playback` (line 269) drops queued audio on barge-in.
+   - **Mic** (`_mic_worker`, line 282): Daemon thread reading 16 kHz PCM continuously and handing chunks to the event loop via `call_soon_threadsafe`. Blocking reads live here so the WebSocket keeps being serviced while the person talks. There is no local record-then-send stall and no local VAD.
+   - **Echo guard**: the Pi has no acoustic echo cancellation, so while `is_speaking()` is true the mic is replaced with *silence* (never dropped — server VAD needs a continuous stream) unless it clears `BARGE_IN_RMS`. `--no-barge-in` makes it fully deaf while talking.
 
 6. **Gemini Live Session** (halloween_roaster.py:253-379)
-   - **`_receive_turn(session)`** (line 253, async): Consumes one complete model turn; spawns playback thread for real-time audio output; collects audio bytes + output transcription; times out after 30s
-   - **`_live_session(image_bytes)`** (line 301, async): Opens a single WebSocket session via `client.aio.live.connect()`; sends costume image + text prompt for the initial roast; runs up to 3 voice exchange rounds; sends raw mic PCM directly to Gemini (no STT step); signals end-of-user-audio with `audio_stream_end=True`
+   - **`_mic_pump(session, mic_q)`** (line 328, async): Forwards mic chunks to Gemini as they arrive.
+   - **`_receive_loop(session, ...)`** (line 341, async): Runs for the whole session. Streams model audio to the speaker, accumulates **both** transcripts, flushes playback on `interrupted`, and sets an event on each `turn_complete`.
+   - **`_await_turn(...)`** (line 375, async): Waits for one completed model turn. Gives up after `IDLE_TIMEOUT_S` of true silence, but any activity resets the clock to `TURN_TIMEOUT_S` so a slow reply is never cut off. Returns False if the receive loop dies or the session cap is hit.
+   - **`_live_session(image_bytes)`** (line 417, async): Opens one WebSocket via `client.aio.live.connect()`, sends the costume image + trigger text, then opens the mic for the rest of the session. Gemini's **server-side VAD** decides turn boundaries — no `audio_stream_end` signal.
 
-7. **Interaction Orchestration** (halloween_roaster.py:385-418)
-   - `run_interaction()` (line 385): Captures image, bridges sync→async with `asyncio.run(_live_session(...))`, saves trace
-   - `_save_trace()` (line 407): Writes `traces/roast_YYYYMMDD_HHMMSS.jpg` and `traces/roast_YYYYMMDD_HHMMSS.json`
+7. **Interaction Orchestration** (halloween_roaster.py:559-596)
+   - `run_interaction()` (line 559): Captures image, bridges sync→async with `asyncio.run(_live_session(...))`, saves trace
+   - `_save_trace()` (line 581): Writes `traces/roast_YYYYMMDD_HHMMSS.jpg` and `traces/roast_YYYYMMDD_HHMMSS.json`
 
-8. **Main Loop** (halloween_roaster.py:424-468)
-   - `run()` (line 424): Delegates to `_run_auto_detect()` or `_run_manual()`
-   - `_run_auto_detect()` (line 434): Polls with 0.5s sleep; detects person after cooldown expires; triggers `run_interaction()`
-   - `_run_manual()` (line 454): Blocks on `input()` waiting for Enter; no cooldown enforced
-   - `cleanup()` (line 464): Releases OpenCV capture and terminates PyAudio
+8. **Main Loop** (halloween_roaster.py:598-650)
+   - `run()` (line 598): Delegates to `_run_auto_detect()` or `_run_manual()`
+   - `_run_auto_detect()` (line 608): Polls with 0.5s sleep; detects person after cooldown expires; triggers `run_interaction()`
+   - `_run_manual()` (line 628): Blocks on `input()` waiting for Enter; no cooldown enforced
+   - `cleanup()` (line 638): Stops the playback thread, closes the speaker stream, releases OpenCV capture, terminates PyAudio
 
 ### Interaction Flow
 
@@ -125,9 +136,13 @@ SYSTEM_PROMPT = "..."  # ~1200-char personality prompt
 2. When cooldown has expired and a person is detected:
    - Capture 1920x1080 JPEG
    - Open Gemini Live WebSocket session
-   - Send image + trigger text → receive and play roast audio
-   - Up to 3 voice exchanges: record mic → send PCM to Gemini → play comeback audio
-   - If no response on first exchange: send snarky farewell prompt → play farewell
+   - Send image + trigger text → stream roast audio back and play it as it arrives
+   - Open the mic for the rest of the session. It streams continuously; Gemini's
+     server-side VAD finds the utterance boundaries. Up to `MAX_EXCHANGES` comebacks.
+   - The person can talk over the roast — barge-in flushes queued audio and Gemini
+     starts a new turn
+   - If nobody speaks for `IDLE_TIMEOUT_S` on the first exchange: send snarky
+     farewell prompt → play farewell
 3. Save trace files; start cooldown timer; resume monitoring
 
 **Manual Mode** (`--manual` flag):
@@ -147,11 +162,22 @@ config = {
     },
     "system_instruction": SYSTEM_PROMPT,
     "thinking_config": {"thinking_level": "minimal"},  # lowest latency
-    "output_audio_transcription": {},  # enables transcript for trace files
+    # both directions, so traces carry what the person actually said
+    "input_audio_transcription": {},
+    "output_audio_transcription": {},
+    # server-side VAD ends the turn after VAD_SILENCE_MS of quiet, replacing
+    # the old local record-then-send loop and its 2000 ms stall
+    "realtime_input_config": {
+        "automatic_activity_detection": {
+            "disabled": False,
+            "prefix_padding_ms": VAD_PREFIX_PADDING_MS,
+            "silence_duration_ms": VAD_SILENCE_MS,
+        }
+    },
 }
 ```
 
-### Trace File Generation (halloween_roaster.py:407-418)
+### Trace File Generation (halloween_roaster.py:581-596)
 
 After each interaction, two files are written to `traces/`:
 
@@ -165,7 +191,7 @@ After each interaction, two files are written to `traces/`:
   "model": "gemini-3.1-flash-live-preview",
   "conversation_history": [
     {"role": "assistant", "content": "roast text or [audio roast]"},
-    {"role": "user",      "content": "[voice]"},
+    {"role": "user",      "content": "what the person actually said"},
     {"role": "assistant", "content": "comeback text or [audio comeback]"}
   ],
   "exchanges_count": 1,
@@ -195,6 +221,9 @@ After each interaction, two files are written to `traces/`:
 - `self.client`: Gemini API client (persistent across interactions)
 - `self.cap`: OpenCV VideoCapture (persistent)
 - `self.pa`: PyAudio instance (persistent)
+- `self.speaker_stream`, `self.play_thread`, `self.play_q`, `self.play_stop`: speaker output, opened once and shared by every interaction
+- `self.playback_until`: monotonic time the queued audio stops sounding — drives `is_speaking()` and the echo guard
+- `self.barge_in`: whether the mic is live while the roaster talks
 - `self.auto_detect`: Boolean for mode selection
 - `self.cooldown_seconds`: Configurable cooldown duration
 - `self.last_interaction_time`: Timestamp for cooldown tracking
@@ -206,7 +235,9 @@ After each interaction, two files are written to `traces/`:
 - Missing API key: raises `ValueError` at init
 - Camera not found: raises `RuntimeError` at init
 - Gemini response timeout: prints warning, moves on (30s limit per turn)
-- No user speech detected: returns `None` from `record_pcm()`; triggers farewell on first exchange, skips subsequent exchanges
+- No user speech detected: `_await_turn()` returns False after `IDLE_TIMEOUT_S`; triggers farewell on first exchange, ends the session otherwise
+- Live stream dies mid-session: `_await_turn()` notices the dead receive task and returns instead of blocking
+- Mic or speaker stream fails: the worker prints a warning and the session degrades rather than crashing
 - YOLO11n NCNN export failure: falls back to standard model silently
 
 ## Customization Points
@@ -221,13 +252,17 @@ After each interaction, two files are written to `traces/`:
 - Voice: `"voice_name": "Charon"` in `_live_session()` (halloween_roaster.py:311) — other options: Puck, Kore, Fenrir, Aoede, etc.
 
 ### Conversation Length
-- Change `range(3)` in `_live_session()` (halloween_roaster.py:341) to allow more/fewer exchanges
+- `MAX_EXCHANGES` (halloween_roaster.py:56) — voice exchanges after the opening roast
 
 ### Timeouts
-- Per-turn Gemini response timeout: `timeout=30.0` in `_receive_turn()` (halloween_roaster.py:253)
-- Max mic recording: `max_seconds=8` in `record_pcm()` calls (halloween_roaster.py:343)
-- Silence detection: `silence_timeout=2.0` in `record_pcm()` calls (halloween_roaster.py:343)
-- Silence RMS threshold: `silence_rms = 300` (halloween_roaster.py:221) — raise if background is noisy
+All in the constants block at halloween_roaster.py:54-71:
+- `VAD_SILENCE_MS = 700` — end-of-utterance quiet before Gemini closes the turn. This is the main knob for perceived snappiness.
+- `VAD_PREFIX_PADDING_MS = 300` — audio kept from just before speech onset
+- `TURN_TIMEOUT_S = 30.0` — cap on one model turn once it is under way
+- `IDLE_TIMEOUT_S = 12.0` — silence before assuming they've wandered off
+- `SESSION_MAX_S = 150.0` — hard cap on one interaction
+- `BARGE_IN_RMS = 1200` — how loud you must be to talk over the roaster. Raise it if the roaster interrupts itself; lower it if it won't let you cut in.
+- `ECHO_TAIL_S = 0.25` — extra echo guard for speaker/Bluetooth latency
 
 ### Cooldown Duration
 - Default: 60 seconds
@@ -251,6 +286,16 @@ After each interaction, two files are written to `traces/`:
 1. Cooldown timing logic
 2. Mode selection (auto vs manual)
 3. Detection parameter validation
+
+**`test_audio_pipeline.py`** tests the full-duplex audio path with no hardware,
+API key, or network. It stubs PyAudio/OpenCV/PIL/dotenv/google-genai in
+`sys.modules` and drives the *real* functions against a fake Live session:
+1. Speaker stream is opened once, not per turn
+2. Playback-window accounting and barge-in flush
+3. Echo guard — suppresses speaker bleed, passes genuine interruptions, never gaps the stream
+4. Turn deadline extends on activity, gives up on silence, detects a dead stream
+5. Session config enables both transcriptions and server-side VAD
+6. Conversation log carries both sides; mic is streamed, not buffered
 
 Run `test_components.py` before deploying to catch configuration issues early.
 

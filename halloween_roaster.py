@@ -10,6 +10,16 @@ What changed from the original:
   - Microphone audio goes straight to Gemini as raw PCM — no transcription step.
   - PyAudio handles both mic input and speaker output.
   - One API key, one connection, dramatically lower end-to-end latency.
+
+The audio path is full duplex:
+  - The mic streams continuously for the whole session and Gemini's server-side
+    VAD finds the utterance boundaries. Nothing is recorded to a buffer and sent
+    after the fact, so there is no local end-of-speech stall.
+  - Blocking PyAudio reads happen on a worker thread, so the event loop is never
+    stalled and the WebSocket keeps being serviced while someone is talking.
+  - The person can interrupt the roast; queued audio is dropped on barge-in.
+  - The speaker stream is opened once for the life of the process, not per turn.
+  - Both sides of the conversation are transcribed into the trace files.
 """
 
 import os
@@ -43,6 +53,32 @@ SPEAKER_RATE  = 24000        # Gemini Live outputs 24 kHz PCM
 AUDIO_FORMAT  = pyaudio.paInt16
 CHANNELS      = 1
 CHUNK         = 1024
+SAMPLE_WIDTH  = 2            # bytes per sample (paInt16)
+
+# ----------------------------------------------------------------------------
+# Turn-taking
+#
+# Gemini's server-side VAD decides when an utterance ends. The mic streams
+# continuously, so there is no local record-then-send stall.
+# ----------------------------------------------------------------------------
+VAD_SILENCE_MS        = 700    # end-of-utterance quiet before the turn closes
+VAD_PREFIX_PADDING_MS = 300    # audio kept from just before speech onset
+MAX_EXCHANGES         = 3      # voice exchanges after the opening roast
+TURN_TIMEOUT_S        = 30.0   # cap on one model turn once it's under way
+IDLE_TIMEOUT_S        = 12.0   # silence before we assume they've wandered off
+SESSION_MAX_S         = 150.0  # hard cap on one interaction
+DRAIN_TIMEOUT_S       = 20.0   # cap on waiting for playback to finish
+
+# ----------------------------------------------------------------------------
+# Echo guard
+#
+# The Pi has no acoustic echo cancellation, so an always-open mic sitting next
+# to the speaker hears the roast and interrupts it. While the roaster is
+# talking, mic audio is replaced with silence unless it clears BARGE_IN_RMS —
+# raise it if the roaster cuts itself off, lower it if it won't let you speak.
+# ----------------------------------------------------------------------------
+BARGE_IN_RMS = 1200          # amplitude needed to talk over the roaster
+ECHO_TAIL_S  = 0.25          # extra guard for speaker/Bluetooth latency
 
 # ----------------------------------------------------------------------------
 # Gemini model + system prompt
@@ -65,11 +101,17 @@ SYSTEM_PROMPT = (
 
 
 class HalloweenRoaster:
-    def __init__(self, auto_detect: bool = True, cooldown_seconds: int = 60):
+    def __init__(
+        self, auto_detect: bool = True, cooldown_seconds: int = 60,
+        barge_in: bool = True,
+    ):
         """
         Args:
             auto_detect:       Use YOLO11n + motion detection (default True).
             cooldown_seconds:  Wait time between interactions (default 60s).
+            barge_in:          Let people talk over the roast (default True).
+                               Turn off if the speaker bleeds into the mic badly
+                               enough that the roaster interrupts itself.
         """
         # --- Gemini client ---
         api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
@@ -82,6 +124,7 @@ class HalloweenRoaster:
 
         self.auto_detect      = auto_detect
         self.cooldown_seconds = cooldown_seconds
+        self.barge_in         = barge_in
         self.last_interaction_time = 0
 
         self.traces_dir = Path("traces")
@@ -90,6 +133,14 @@ class HalloweenRoaster:
         # --- PyAudio (replaces pygame + SpeechRecognition) ---
         print("Initializing audio (PyAudio)...")
         self.pa = pyaudio.PyAudio()
+
+        # Speaker state. The output stream and its thread are opened once, on
+        # first use, and shared by every interaction — see _ensure_speaker().
+        self.speaker_stream = None
+        self.play_thread    = None
+        self.play_q         = queue.Queue()
+        self.play_stop      = threading.Event()
+        self.playback_until = 0.0   # monotonic time the queued audio runs out
 
         # --- Camera (USB: Arducam 4K 8MP IMX219) ---
         print("Initializing camera...")
@@ -182,126 +233,205 @@ class HalloweenRoaster:
         return pil, buf.getvalue()
 
     # --------------------------------------------------------------------
-    # Audio I/O  (replaces gTTS + pygame + SpeechRecognition)
+    # Audio I/O  (full-duplex: persistent speaker + continuously streamed mic)
     # --------------------------------------------------------------------
 
-    def _play_worker(self, audio_q: queue.Queue, stop_evt: threading.Event):
-        """Background thread: writes raw 24 kHz PCM chunks to the speaker."""
-        stream = self.pa.open(
+    def _ensure_speaker(self):
+        """
+        Open the speaker stream and its playback thread once, then reuse them
+        for the life of the process. Opening a PyAudio output stream costs real
+        time on a Pi — noticeably more over Bluetooth — so paying it per turn
+        put dead air in front of every roast.
+        """
+        if self.speaker_stream is not None:
+            return
+        self.speaker_stream = self.pa.open(
             format=AUDIO_FORMAT, channels=CHANNELS,
             rate=SPEAKER_RATE, output=True, frames_per_buffer=CHUNK
         )
-        try:
-            while not stop_evt.is_set():
-                try:
-                    chunk = audio_q.get(timeout=0.1)
-                    if chunk is None:   # sentinel — done
-                        break
-                    stream.write(chunk)
-                except queue.Empty:
-                    continue
-        finally:
-            stream.stop_stream()
-            stream.close()
+        self.play_thread = threading.Thread(target=self._play_worker, daemon=True)
+        self.play_thread.start()
 
-    def record_pcm(
-        self, max_seconds: int = 8, silence_timeout: float = 2.0
-    ) -> Optional[bytes]:
+    def _play_worker(self):
+        """Background thread: writes queued 24 kHz PCM to the speaker."""
+        while not self.play_stop.is_set():
+            try:
+                chunk = self.play_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                self.speaker_stream.write(chunk)
+            except Exception as exc:
+                print(f"  ⚠️  Speaker write failed: {exc}")
+
+    def _enqueue_audio(self, chunk: bytes):
         """
-        Record from the microphone as raw 16 kHz, 16-bit PCM.
-        Stops early after `silence_timeout` seconds of quiet.
-        Returns None if no speech was detected.
+        Queue PCM for playback and extend the modelled speaker-busy window.
+
+        `playback_until` tracks when the queued audio will actually finish
+        coming out of the speaker, which is what the echo guard needs — the
+        queue going empty only means the last chunk was handed to PyAudio.
         """
-        print(f"  🎤 Listening (up to {max_seconds}s)...")
+        self.play_q.put(chunk)
+        duration = len(chunk) / (SPEAKER_RATE * SAMPLE_WIDTH)
+        self.playback_until = max(self.playback_until, time.monotonic()) + duration
+
+    def _flush_playback(self):
+        """Drop queued audio on barge-in. The in-flight chunk still plays (~20 ms)."""
+        while True:
+            try:
+                self.play_q.get_nowait()
+            except queue.Empty:
+                break
+        self.playback_until = 0.0
+
+    def is_speaking(self) -> bool:
+        """True while the roast is still audible (plus a tail for speaker latency)."""
+        return time.monotonic() < self.playback_until + ECHO_TAIL_S
+
+    def _mic_worker(self, loop, mic_q: "asyncio.Queue", stop_evt: threading.Event):
+        """
+        Daemon thread: read the mic continuously and hand chunks to the event
+        loop. The blocking PyAudio reads live here so the loop is never stalled
+        and the WebSocket keeps getting serviced while the person talks.
+
+        The stream sent upstream is always continuous — Gemini's server-side VAD
+        needs unbroken audio to find utterance boundaries — so suppressed audio
+        is replaced with silence rather than dropped.
+
+        Suppression exists because the Pi has no acoustic echo cancellation: an
+        open mic beside the speaker hears the roast and would interrupt it. While
+        the roaster is talking, only audio above BARGE_IN_RMS gets through, so a
+        person has to genuinely talk over it to cut in.
+        """
         stream = self.pa.open(
             format=AUDIO_FORMAT, channels=CHANNELS,
             rate=MIC_RATE, input=True, frames_per_buffer=CHUNK
         )
-        frames       = []
-        silence_rms  = 300   # amplitude threshold — tune for your mic
-        silent_count = 0
-        max_silent   = int(MIC_RATE / CHUNK * silence_timeout)
-        heard_speech = False
-
+        silence = b"\x00" * (CHUNK * SAMPLE_WIDTH)
         try:
-            for _ in range(int(MIC_RATE / CHUNK * max_seconds)):
+            while not stop_evt.is_set():
                 data = stream.read(CHUNK, exception_on_overflow=False)
-                frames.append(data)
-                rms = float(np.sqrt(
-                    np.mean(np.frombuffer(data, np.int16).astype(np.float32) ** 2)
-                ))
-                if rms > silence_rms:
-                    heard_speech = True
-                    silent_count = 0
-                elif heard_speech:
-                    silent_count += 1
-                    if silent_count >= max_silent:
-                        break   # end of utterance
+                if self.is_speaking():
+                    if not self.barge_in:
+                        data = silence
+                    else:
+                        rms = float(np.sqrt(np.mean(
+                            np.frombuffer(data, np.int16).astype(np.float32) ** 2
+                        )))
+                        if rms < BARGE_IN_RMS:
+                            data = silence
+                try:
+                    loop.call_soon_threadsafe(mic_q.put_nowait, data)
+                except RuntimeError:
+                    break   # loop already closed — session is over
+        except Exception as exc:
+            print(f"  ⚠️  Mic capture stopped: {exc}")
         finally:
             stream.stop_stream()
             stream.close()
-
-        if not heard_speech:
-            print("  (no speech detected)")
-            return None
-        return b"".join(frames)
 
     # --------------------------------------------------------------------
     # Gemini 3.1 Flash Live session
     # --------------------------------------------------------------------
 
-    async def _receive_turn(self, session, timeout: float = 30.0) -> Tuple[bytes, str]:
-        """
-        Consume one complete model turn from the Live session.
-        Audio chunks are streamed to the speaker in real-time via a
-        background thread so playback starts immediately.
-        Returns (raw_audio_bytes, transcript_string).
-        """
-        audio_q  = queue.Queue()
-        stop_evt = threading.Event()
-        play_thr = threading.Thread(
-            target=self._play_worker, args=(audio_q, stop_evt), daemon=True
-        )
-        play_thr.start()
-
-        audio_buf  = []
-        transcript = ""
-
-        async def _collect():
-            nonlocal transcript
-            async for response in session.receive():
-                sc = response.server_content
-                if sc:
-                    if sc.model_turn:
-                        for part in sc.model_turn.parts:
-                            # NOTE: Gemini 3.1 Flash Live may return audio + transcript
-                            # in the *same* event — process all parts each iteration.
-                            if part.inline_data:
-                                chunk = part.inline_data.data
-                                audio_buf.append(chunk)
-                                audio_q.put(chunk)
-                    if sc.output_transcription:
-                        transcript += sc.output_transcription.text
-                    if sc.turn_complete:
-                        return
-
+    async def _mic_pump(self, session, mic_q: "asyncio.Queue"):
+        """Forward mic chunks to Gemini as they arrive. Cancelled when the session ends."""
         try:
-            await asyncio.wait_for(_collect(), timeout=timeout)
-        except asyncio.TimeoutError:
-            print(f"  ⚠️  Gemini response timed out after {timeout}s — moving on.")
-        finally:
-            audio_q.put(None)       # signal playback thread to finish
-            play_thr.join(timeout=15)
-            stop_evt.set()
+            while True:
+                chunk = await mic_q.get()
+                await session.send_realtime_input(
+                    audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={MIC_RATE}")
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"  ⚠️  Mic upload stopped: {exc}")
 
-        if transcript:
-            print(f"  🎃 Gemini: {transcript}")
-        return b"".join(audio_buf), transcript
+    async def _receive_loop(self, session, turn_done: "asyncio.Event", pending: dict):
+        """
+        Consume the Live stream for the whole session, streaming model audio to
+        the speaker as it arrives and accumulating both sides' transcripts.
+
+        Sets `turn_done` on each completed model turn; the orchestrator clears it.
+        """
+        async for response in session.receive():
+            sc = response.server_content
+            if not sc:
+                continue
+
+            if sc.interrupted:
+                # The person talked over the roast — drop what's still queued.
+                self._flush_playback()
+                print("  ✂️  Interrupted — listening.")
+
+            if sc.model_turn:
+                for part in sc.model_turn.parts:
+                    if part.inline_data:
+                        self._enqueue_audio(part.inline_data.data)
+                        pending["activity"] = True
+
+            if sc.input_transcription and sc.input_transcription.text:
+                pending["user"] += sc.input_transcription.text
+                pending["activity"] = True
+
+            if sc.output_transcription and sc.output_transcription.text:
+                pending["model"] += sc.output_transcription.text
+                pending["activity"] = True
+
+            if sc.turn_complete:
+                turn_done.set()
+
+    async def _await_turn(
+        self, turn_done: "asyncio.Event", pending: dict, recv_task,
+        idle_timeout: float, deadline: float,
+    ) -> bool:
+        """
+        Wait for one complete model turn.
+
+        Gives up after `idle_timeout` of true silence, but any activity — the
+        person starting to speak, or the model starting to answer — resets the
+        clock to TURN_TIMEOUT_S so a slow reply is never cut off mid-sentence.
+        Returns False on timeout, on the hard session cap, or if the socket died.
+        """
+        turn_done.clear()
+        pending["activity"] = False
+        expires = time.monotonic() + idle_timeout
+
+        while not turn_done.is_set():
+            if recv_task.done():
+                exc = recv_task.exception()
+                if exc:
+                    print(f"  ⚠️  Live stream ended: {exc}")
+                return False
+            if pending["activity"]:
+                pending["activity"] = False
+                expires = time.monotonic() + TURN_TIMEOUT_S
+            now = time.monotonic()
+            if now >= expires or now >= deadline:
+                return False
+            try:
+                await asyncio.wait_for(
+                    turn_done.wait(), timeout=min(0.25, expires - now)
+                )
+            except asyncio.TimeoutError:
+                continue
+        return True
+
+    async def _drain_playback(self, timeout: float = DRAIN_TIMEOUT_S):
+        """Let queued audio finish before we tear the session down."""
+        expires = time.monotonic() + timeout
+        while self.is_speaking() and time.monotonic() < expires:
+            await asyncio.sleep(0.1)
 
     async def _live_session(self, image_bytes: bytes) -> dict:
         """
         Open one Gemini 3.1 Flash Live WebSocket session for a complete
-        trick-or-treater interaction (roast + up to 3 voice exchanges).
+        trick-or-treater interaction (roast + up to MAX_EXCHANGES exchanges).
+
+        The mic streams continuously for the whole session and Gemini's
+        server-side VAD decides when an utterance ends, so there is no local
+        record-then-send stall and the person can interrupt the roast.
         """
         config = {
             "response_modalities": ["AUDIO"],
@@ -314,64 +444,123 @@ class HalloweenRoaster:
             "system_instruction": SYSTEM_PROMPT,
             # minimal thinking = lowest latency (default for 3.1)
             "thinking_config": {"thinking_level": "minimal"},
-            # capture transcriptions so trace files remain readable
+            # both directions, so traces carry what the person actually said
+            "input_audio_transcription": {},
             "output_audio_transcription": {},
+            # server-side VAD: ends the turn after VAD_SILENCE_MS of quiet
+            "realtime_input_config": {
+                "automatic_activity_detection": {
+                    "disabled": False,
+                    "prefix_padding_ms": VAD_PREFIX_PADDING_MS,
+                    "silence_duration_ms": VAD_SILENCE_MS,
+                }
+            },
         }
 
-        conversation_log  = []
-        exchanges_count   = 0
+        conversation_log = []
+        exchanges_count  = 0
 
-        async with self.client.aio.live.connect(model=MODEL, config=config) as session:
+        self._ensure_speaker()
+        self._flush_playback()   # nothing from a previous interaction should leak in
 
-            # ── Initial roast ────────────────────────────────────────────
-            print("Sending costume image to Gemini Live...")
-            await session.send_realtime_input(
-                video=types.Blob(data=image_bytes, mime_type="image/jpeg")
-            )
-            await session.send_realtime_input(
-                text="Roast this trick-or-treater's Halloween costume!"
-            )
-            _, roast_text = await self._receive_turn(session)
-            conversation_log.append({
-                "role": "assistant",
-                "content": roast_text or "[audio roast]"
-            })
+        loop      = asyncio.get_running_loop()
+        mic_q     = asyncio.Queue()
+        mic_stop  = threading.Event()
+        mic_thr   = None
+        pump_task = None
+        recv_task = None
+        pending   = {"user": "", "model": "", "activity": False}
+        turn_done = asyncio.Event()
+        deadline  = time.monotonic() + SESSION_MAX_S
 
-            # ── Conversation loop (up to 3 exchanges) ────────────────────
-            for i in range(3):
-                print(f"\n--- Exchange {i + 1}/3 ---")
-                user_audio = self.record_pcm(max_seconds=8, silence_timeout=2.0)
-
-                if user_audio is None:
-                    # No response from the trick-or-treater
-                    if i == 0:
-                        await session.send_realtime_input(
-                            text=(
-                                "They didn't respond at all. Give a quick snarky farewell "
-                                "— mock them for being too stunned, scared, or embarrassed to reply."
-                            )
-                        )
-                        _, farewell = await self._receive_turn(session)
-                        conversation_log.append({
-                            "role": "assistant",
-                            "content": farewell or "[farewell audio]"
-                        })
-                    break
-
-                # Send raw mic audio directly to Gemini — no STT step needed
-                print("  Sending voice response to Gemini Live...")
-                conversation_log.append({"role": "user", "content": "[voice]"})
-                await session.send_realtime_input(
-                    audio=types.Blob(data=user_audio, mime_type="audio/pcm;rate=16000")
+        def flush_turn() -> bool:
+            """Move accumulated transcripts into the log. True if the person spoke."""
+            spoke = bool(pending["user"].strip())
+            if spoke:
+                print(f"  🗣️  Them: {pending['user'].strip()}")
+                conversation_log.append(
+                    {"role": "user", "content": pending["user"].strip()}
                 )
-                # Signal end-of-stream so Gemini doesn't wait for more audio
-                await session.send_realtime_input(audio_stream_end=True)
-                _, comeback = await self._receive_turn(session)
-                conversation_log.append({
-                    "role": "assistant",
-                    "content": comeback or "[audio comeback]"
-                })
-                exchanges_count = i + 1
+            text = pending["model"].strip()
+            if text:
+                print(f"  🎃 Gemini: {text}")
+            conversation_log.append(
+                {"role": "assistant", "content": text or "[audio response]"}
+            )
+            pending["user"] = pending["model"] = ""
+            return spoke
+
+        try:
+            async with self.client.aio.live.connect(model=MODEL, config=config) as session:
+                recv_task = asyncio.create_task(self._receive_loop(session, turn_done, pending))
+
+                # ── Initial roast ────────────────────────────────────────
+                print("Sending costume image to Gemini Live...")
+                await session.send_realtime_input(
+                    video=types.Blob(data=image_bytes, mime_type="image/jpeg")
+                )
+                await session.send_realtime_input(
+                    text="Roast this trick-or-treater's Halloween costume!"
+                )
+
+                # Open the mic now, not after the roast — the opening roast is
+                # the longest thing the roaster says and the most likely thing
+                # someone talks over. The prompt is already in flight, so this
+                # leaves no window for ambient noise to trigger a stray turn.
+                mic_thr = threading.Thread(
+                    target=self._mic_worker, args=(loop, mic_q, mic_stop), daemon=True
+                )
+                mic_thr.start()
+                pump_task = asyncio.create_task(self._mic_pump(session, mic_q))
+
+                if await self._await_turn(
+                    turn_done, pending, recv_task, TURN_TIMEOUT_S, deadline
+                ):
+                    flush_turn()
+                else:
+                    print("  ⚠️  No opening roast — moving on.")
+
+                print(f"  🎤 Live — talk any time ({MAX_EXCHANGES} exchanges max).")
+
+                for i in range(MAX_EXCHANGES):
+                    got_turn = await self._await_turn(
+                        turn_done, pending, recv_task, IDLE_TIMEOUT_S, deadline
+                    )
+                    if not got_turn:
+                        if i == 0:
+                            # Nobody said anything — send them off with a jab.
+                            await session.send_realtime_input(
+                                text=(
+                                    "They didn't respond at all. Give a quick snarky farewell "
+                                    "— mock them for being too stunned, scared, or embarrassed to reply."
+                                )
+                            )
+                            if await self._await_turn(
+                                turn_done, pending, recv_task, TURN_TIMEOUT_S, deadline
+                            ):
+                                flush_turn()
+                        break
+                    if flush_turn():
+                        exchanges_count = i + 1
+                    if time.monotonic() >= deadline:
+                        print("  ⏱️  Session cap reached — wrapping up.")
+                        break
+
+                await self._drain_playback()
+
+        finally:
+            mic_stop.set()
+            for task in (pump_task, recv_task):
+                if task and not task.done():
+                    task.cancel()
+            for task in (pump_task, recv_task):
+                if task:
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+            if mic_thr:
+                mic_thr.join(timeout=2)
 
         return {
             "conversation_history": conversation_log,
@@ -463,6 +652,12 @@ class HalloweenRoaster:
 
     def cleanup(self):
         print("Cleaning up...")
+        self.play_stop.set()
+        if self.play_thread:
+            self.play_thread.join(timeout=2)
+        if self.speaker_stream:
+            self.speaker_stream.stop_stream()
+            self.speaker_stream.close()
         self.cap.release()
         self.pa.terminate()
         print("Goodbye! 🎃")
@@ -487,17 +682,23 @@ Examples:
   python3 halloween_roaster.py              # Auto-detect mode (default)
   python3 halloween_roaster.py --manual     # Press Enter to trigger each roast
   python3 halloween_roaster.py --cooldown 90
+  python3 halloween_roaster.py --no-barge-in    # Speaker bleeds into the mic
         """,
     )
     parser.add_argument("--manual",   action="store_true", help="Disable auto-detection")
     parser.add_argument("--cooldown", type=int, default=60,
                         help="Seconds between detections (default: 60)")
+    parser.add_argument("--no-barge-in", action="store_true",
+                        help="Ignore the mic while the roaster is talking. Use if "
+                             "the speaker bleeds into the mic and the roaster "
+                             "interrupts itself.")
     args = parser.parse_args()
 
     try:
         roaster = HalloweenRoaster(
             auto_detect=not args.manual,
             cooldown_seconds=args.cooldown,
+            barge_in=not args.no_barge_in,
         )
         roaster.run()
     except KeyboardInterrupt:

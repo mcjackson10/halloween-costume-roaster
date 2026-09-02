@@ -270,17 +270,33 @@ system_prompt = """You are a snarky, witty Halloween character..."""
 
 ### Change Conversation Length
 
-Modify the range in line ~274:
+Edit the constants block near the top of `halloween_roaster.py`:
 ```python
-for i in range(3):  # Change 3 to desired number of exchanges
+MAX_EXCHANGES = 3      # voice exchanges after the opening roast
+SESSION_MAX_S = 150.0  # hard cap on one interaction
 ```
 
-### Adjust Listening Timeout
+### Adjust Turn-Taking and Listening
 
-Change timeout values (line ~276):
+Gemini's server-side VAD decides when someone has finished talking — there is no
+local recording timeout to tune. The knobs are:
 ```python
-user_speech = self.listen_for_speech(timeout=8)  # Seconds to wait
+VAD_SILENCE_MS = 700    # quiet before Gemini closes the turn (snappiness)
+IDLE_TIMEOUT_S = 12.0   # silence before assuming they wandered off
+TURN_TIMEOUT_S = 30.0   # cap on one model turn once it is under way
 ```
+
+### Barge-In and Echo
+
+The person can talk over the roast. Because the Pi has no acoustic echo
+cancellation, the mic is gated while the roaster is speaking:
+```python
+BARGE_IN_RMS = 1200   # how loud you must be to cut in
+ECHO_TAIL_S  = 0.25   # extra guard for speaker/Bluetooth latency
+```
+Raise `BARGE_IN_RMS` if the roaster interrupts itself; lower it if it won't let
+you cut in. If your speaker bleeds into the mic badly, run with `--no-barge-in`
+to make it fully deaf while talking.
 
 ## Trace Files and Cloud Storage
 

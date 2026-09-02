@@ -166,8 +166,9 @@ Edit prompts in `halloween_roaster.py`:
 - halloween_roaster.py:287-290 - Conversation system prompt
 
 ### Interaction Length
-- Modify `for i in range(3)` at halloween_roaster.py:390
-- Adjust timeout in `listen_for_speech()` calls at halloween_roaster.py:392
+- `MAX_EXCHANGES` and `SESSION_MAX_S` in the constants block
+- `VAD_SILENCE_MS` / `IDLE_TIMEOUT_S` control turn-taking; server-side VAD ends
+  utterances, so there is no local recording timeout to adjust
 
 ### Camera Settings
 - Resolution: halloween_roaster.py:55-58
