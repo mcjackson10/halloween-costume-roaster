@@ -102,7 +102,7 @@ SYSTEM_PROMPT = "..."  # ~1200-char personality prompt
 
 5. **Audio I/O with PyAudio** (halloween_roaster.py:188-247)
    - **Playback** (`_play_worker`, line 188): Background thread consuming a `queue.Queue` of raw 24 kHz PCM chunks and writing them to the speaker stream in real time
-   - **Recording** (`record_pcm`, line 207): Records from mic at 16 kHz; stops after `silence_timeout` (2.0s default) of sub-threshold audio (RMS < 300); returns `None` if no speech detected
+   - **Recording** (`record_pcm`, line 207): Records from mic at 16 kHz; stops after `silence_timeout` (1.0s default) of sub-threshold audio (RMS < 300); returns `None` if no speech detected
 
 6. **Gemini Live Session** (halloween_roaster.py:253-379)
    - **`_receive_turn(session)`** (line 253, async): Consumes one complete model turn; spawns playback thread for real-time audio output; collects audio bytes + output transcription; times out after 30s
@@ -226,7 +226,7 @@ After each interaction, two files are written to `traces/`:
 ### Timeouts
 - Per-turn Gemini response timeout: `timeout=30.0` in `_receive_turn()` (halloween_roaster.py:253)
 - Max mic recording: `max_seconds=8` in `record_pcm()` calls (halloween_roaster.py:343)
-- Silence detection: `silence_timeout=2.0` in `record_pcm()` calls (halloween_roaster.py:343)
+- Silence detection: `silence_timeout=1.0` in `record_pcm()` calls (halloween_roaster.py:343)
 - Silence RMS threshold: `silence_rms = 300` (halloween_roaster.py:221) — raise if background is noisy
 
 ### Cooldown Duration

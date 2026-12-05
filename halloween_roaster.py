@@ -205,7 +205,7 @@ class HalloweenRoaster:
             stream.close()
 
     def record_pcm(
-        self, max_seconds: int = 8, silence_timeout: float = 2.0
+        self, max_seconds: int = 8, silence_timeout: float = 1.0
     ) -> Optional[bytes]:
         """
         Record from the microphone as raw 16 kHz, 16-bit PCM.
@@ -340,7 +340,7 @@ class HalloweenRoaster:
             # ── Conversation loop (up to 3 exchanges) ────────────────────
             for i in range(3):
                 print(f"\n--- Exchange {i + 1}/3 ---")
-                user_audio = self.record_pcm(max_seconds=8, silence_timeout=2.0)
+                user_audio = self.record_pcm(max_seconds=8, silence_timeout=1.0)
 
                 if user_audio is None:
                     # No response from the trick-or-treater
